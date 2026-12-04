@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://zadrazilantonin13-afk.github.io/antzaden-ai/sitemap.xml
