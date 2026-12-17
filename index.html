@@ -209,6 +209,7 @@ main{padding:10px 10px 0}
           <input id="input" type="text" placeholder="Napiš zprávu nebo otázku k obrázku..." autocomplete="off" maxlength="4000">
           <button id="send" type="submit">➤</button>
         </form>
+        <div id="image-prompt-hint" hidden style="font-size:11px;color:#b8ddff;padding:7px 3px 0;line-height:1.45">🌐 Zadání pro vytvoření obrázku piš anglicky (English).</div>
         <div id="image-quota-status" style="font-size:11px;color:#91a397;padding:7px 3px 0">Denní limit obrázků: načítám…</div>
 
         <div class="voicebar">
@@ -457,7 +458,7 @@ const requiredIds=[
 "account-open","account-overlay","account-close","account-title","account-intro","account-auth-view","account-profile-view","account-tab-login","account-tab-register","account-login-form","account-register-form","account-login-username","account-login-password","account-login-submit","account-register-display","account-register-username","account-register-password","account-register-password2","account-register-submit","account-current-username","account-profile-username","account-profile-display","account-profile-public","account-profile-save","account-current-password","account-new-password","account-password-save","account-logout","account-message",
 "new-chat","refresh-chats","form","input","send",
 "image-button","image-generate-button","image-file","image-preview","image-preview-img",
-"image-preview-name","image-remove","image-quota-status",
+"image-preview-name","image-remove","image-quota-status","image-prompt-hint",
 "voice-mic","voice-toggle","voice-status","admin-screen",
 "admin-login","admin-dashboard","admin-password",
 "admin-login-button","admin-error","admin-refresh",
@@ -510,27 +511,57 @@ method:"POST",headers,
 body:JSON.stringify({action,...(useToken&&sessionToken?{token:sessionToken}:{}),...extra})
 });
 const data=await readResponse(response);
-if(!response.ok||data.error)throw new Error(data.error||"Chyba serveru "+response.status);
+if(!response.ok||data.error){
+const error=new Error(data.error||"Chyba serveru "+response.status);
+error.code=data.code||"";
+error.quota=data.quota||null;
+error.status=response.status;
+throw error;
+}
 return data;
+}
+
+function imageQuotaIsExhausted(){
+return !state.imageQuotaUnlimited&&Number(state.imageQuotaRemaining)<=0;
+}
+
+function applyImageQuota(quota={}){
+state.imageQuotaUnlimited=Boolean(quota.unlimited);
+state.imageQuotaRemaining=state.imageQuotaUnlimited?null:Number(quota.remaining??0);
+const exhausted=imageQuotaIsExhausted();
+const status=$("image-quota-status");
+if(state.imageQuotaUnlimited){
+status.textContent="Obrázky: neomezeně (ADMIN / OWNER)";
+}else if(exhausted){
+status.textContent="Denní limit 2 obrázků je vyčerpán. Obnoví se zítra.";
+}else{
+status.textContent="Dnes můžeš ještě analyzovat nebo vytvořit "+state.imageQuotaRemaining+" ze 2 obrázků.";
+}
+status.style.color=exhausted?"#ffb36b":"#91a397";
+$("image-button").disabled=!state.chatEnabled||state.busy||exhausted;
+const generateButton=$("image-generate-button");
+generateButton.disabled=!state.chatEnabled||state.busy||exhausted;
+if(exhausted){
+state.imageGenerateMode=false;
+generateButton.classList.remove("active");
+generateButton.textContent="🎨 Limit vyčerpán";
+$("image-prompt-hint").hidden=true;
+$("input").placeholder="Denní limit obrázků je vyčerpán.";
+}else if(generateButton.textContent==="🎨 Limit vyčerpán"){
+generateButton.textContent="🎨 Vytvořit";
+$("input").placeholder="Napiš zprávu nebo otázku k obrázku...";
+}
 }
 
 async function updateImageQuota(){
 try{
 const data=await api("image-quota");
-const quota=data.quota||{};
-state.imageQuotaUnlimited=Boolean(quota.unlimited);
-state.imageQuotaRemaining=quota.unlimited?null:Number(quota.remaining||0);
-if(quota.unlimited){
-$("image-quota-status").textContent="Obrázky: neomezeně (ADMIN / OWNER)";
-}else{
-$("image-quota-status").textContent="Dnes můžeš ještě analyzovat nebo vytvořit "+state.imageQuotaRemaining+" ze 2 obrázků.";
-}
-$("image-quota-status").style.color=(!quota.unlimited&&state.imageQuotaRemaining===0)?"#ffb36b":"#91a397";
-$("image-button").disabled=!state.chatEnabled||state.busy||(!quota.unlimited&&state.imageQuotaRemaining===0);
-$("image-generate-button").disabled=!state.chatEnabled||state.busy||(!quota.unlimited&&state.imageQuotaRemaining===0);
+applyImageQuota(data.quota||{});
 }catch(error){
 console.warn("Nepodařilo se načíst limit obrázků:",error);
-$("image-quota-status").textContent="Denní limit obrázků se nepodařilo načíst.";
+$("image-quota-status").textContent="Denní limit obrázků se nepodařilo načíst. Generování je dočasně vypnuté.";
+$("image-quota-status").style.color="#ffb36b";
+$("image-button").disabled=true;
 $("image-generate-button").disabled=true;
 }
 }
@@ -665,8 +696,9 @@ banner.append(title,message,countdown);
 $("input").disabled=disabled||state.busy;
 $("send").disabled=disabled||state.busy;
 $("new-chat").disabled=disabled;
-$("image-button").disabled=disabled||state.busy||(!state.imageQuotaUnlimited&&state.imageQuotaRemaining===0);
-$("image-generate-button").disabled=disabled||state.busy||(!state.imageQuotaUnlimited&&state.imageQuotaRemaining===0);
+const quotaExhausted=imageQuotaIsExhausted();
+$("image-button").disabled=disabled||state.busy||quotaExhausted;
+$("image-generate-button").disabled=disabled||state.busy||quotaExhausted;
 $("image-file").disabled=disabled;
 $("voice-mic").disabled=disabled||state.busy;
 $("input").placeholder=disabled?"Chat je pozastaven. Zprávy zatím nelze odesílat.":"Napiš zprávu nebo otázku k obrázku...";
@@ -1161,11 +1193,16 @@ return dataUrl;
 
 $("image-generate-button").addEventListener("click",()=>{
 if(state.busy)return;
+if(imageQuotaIsExhausted()){
+applyImageQuota({limit:2,used:2,remaining:0,unlimited:false});
+return;
+}
 state.imageGenerateMode=!state.imageGenerateMode;
 $("image-generate-button").classList.toggle("active",state.imageGenerateMode);
 $("image-generate-button").textContent=state.imageGenerateMode?"🎨 Tvorba zapnutá":"🎨 Vytvořit";
+$("image-prompt-hint").hidden=!state.imageGenerateMode;
 $("input").placeholder=state.imageGenerateMode
-?"Popiš obrázek, který chceš vytvořit…"
+?"Describe your image in English…"
 :"Napiš zprávu nebo otázku k obrázku...";
 $("input").focus();
 });
@@ -1593,6 +1630,11 @@ scrollDown();
 // GENEROVÁNÍ OBRÁZKŮ – BEZPLATNÝ REŽIM
 async function sendGeneratedImage(){
 if(!state.chatEnabled){applyChatAvailability();return;}
+if(imageQuotaIsExhausted()){
+applyImageQuota({limit:2,used:2,remaining:0,unlimited:false});
+addMessage("Denní limit 2 obrázků už máš vyčerpaný. Tvorba obrázků se znovu zapne zítra.",false);
+return;
+}
 const prompt=$("input").value.trim();
 if(state.busy||!prompt)return;
 if(!state.currentChatId){await createChat();if(!state.currentChatId)return;}
@@ -1614,6 +1656,7 @@ const data=await api("image-generate",{
 chatId:state.currentChatId,
 prompt
 });
+if(data.quota)applyImageQuota(data.quota);
 if(!data.image)throw new Error("Server nevrátil vytvořený obrázek.");
 
 $("typing").style.display="none";
@@ -1627,7 +1670,12 @@ addMessage(imageContent,false);
 await loadChatsListOnly();
 }catch(error){
 $("typing").style.display="none";
+if(error.code==="IMAGE_DAILY_LIMIT"||(error.quota&&!error.quota.unlimited&&Number(error.quota.remaining)<=0)){
+applyImageQuota(error.quota||{limit:2,used:2,remaining:0,unlimited:false});
+addMessage("Denní limit 2 obrázků už máš vyčerpaný. Tvorba obrázků je vypnutá a znovu se zapne zítra.",false);
+}else{
 addMessage("Obrázek se nepodařilo vytvořit.\\n\\n"+error.message,false);
+}
 console.error("Generování obrázku:",error);
 }finally{
 state.busy=false;
